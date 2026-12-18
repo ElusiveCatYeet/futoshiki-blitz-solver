@@ -18,36 +18,69 @@
 import os
 import sys
 
+# Static per-size structure (peers / units / arc masks), built once and
+# reused across the whole batch: with T <= 32 puzzles of the same N this
+# avoids rebuilding identical tables for every puzzle.
+_STRUCTURE = {}
+
+# Popcount lookup for domain masks (N <= 8, so masks fit in 8 bits; the
+# table is sized generously so a stray larger N still works). A list index
+# beats an int.bit_count() method call in the MRV scan, which profiling
+# showed running over a million times on a sparse 32-puzzle batch.
+_POPCOUNT = [bin(i).count("1") for i in range(1 << 12)]
+
+
+def _structure(n):
+    cached = _STRUCTURE.get(n)
+    if cached is not None:
+        return cached
+    nn = n * n
+    peers = []
+    for r in range(n):
+        base = r * n
+        for c in range(n):
+            p = [base + cc for cc in range(n) if cc != c]
+            p += [rr * n + c for rr in range(n) if rr != r]
+            peers.append(tuple(p))
+    units = [tuple(range(r * n, r * n + n)) for r in range(n)]
+    units += [tuple(r * n + c for r in range(n)) for c in range(n)]
+    # cell_units[i]: indices of the row unit and column unit containing i,
+    # used to re-scan only the units a propagation round actually touched.
+    cell_units = [(i // n, n + i % n) for i in range(nn)]
+    full = (1 << n) - 1
+    # Arc masks: above[mn] keeps values > mn, below[mx] keeps values < mx.
+    above = tuple(full & ~((1 << mn) - 1) for mn in range(n + 1))
+    below = tuple((1 << (mx - 1)) - 1 if mx else 0 for mx in range(n + 1))
+    cached = (tuple(peers), tuple(units), tuple(cell_units), above, below)
+    _STRUCTURE[n] = cached
+    return cached
+
 
 def solve_one(n, grid, cons):
     """Return the solved grid as a flat list of n*n ints."""
     nn = n * n
     full = (1 << n) - 1
+    peers, units, cell_units, above_masks, below_masks = _structure(n)
 
-    # Peers (same row or column) and inequality neighbours.
-    peers = [[] for _ in range(nn)]
-    for r in range(n):
-        base = r * n
-        for c in range(n):
-            i = base + c
-            p = peers[i]
-            for cc in range(n):
-                if cc != c:
-                    p.append(base + cc)
-            for rr in range(n):
-                if rr != r:
-                    p.append(rr * n + c)
+    # Inequality neighbours. Duplicate clues (which would make propagation
+    # redo the same arc work) are dropped; a self-clue is unsatisfiable.
     greater = [[] for _ in range(nn)]  # greater[i]: cells that must exceed i
     lesser = [[] for _ in range(nn)]   # lesser[i]: cells that must be below i
+    seen = set()
+    uniq_cons = []
     for a, b in cons:
+        if a == b:
+            raise ValueError("unsatisfiable puzzle")
+        if (a, b) in seen:
+            continue
+        seen.add((a, b))
+        uniq_cons.append((a, b))
         greater[a].append(b)
         lesser[b].append(a)
-
-    units = []
-    for r in range(n):
-        units.append(list(range(r * n, r * n + n)))
-    for c in range(n):
-        units.append([r * n + c for r in range(n)])
+    cons = uniq_cons
+    # Static MRV tie-break degree, computed once instead of per search node.
+    degree = [len(peers[i]) + len(greater[i]) + len(lesser[i])
+              for i in range(nn)]
 
     # Initial domains, tightened by inequality chain length: a cell with a
     # chain of L cells forced below it is at least L+1, and symmetrically
@@ -77,18 +110,20 @@ def solve_one(n, grid, cons):
 
     def propagate(dom, queue):
         """Prune dom in place to a fixpoint. queue holds cells whose domain
-        just shrank. Returns False on contradiction."""
-        inqueue = [False] * nn
+        just shrank; on success the (grown) queue lists every cell that
+        changed, which the caller uses to limit hidden-single rescans.
+        Returns None on contradiction."""
+        inqueue = bytearray(nn)
         for i in queue:
-            inqueue[i] = True
+            inqueue[i] = 1
         head = 0
         while head < len(queue):
             i = queue[head]
             head += 1
-            inqueue[i] = False
+            inqueue[i] = 0
             d = dom[i]
             if d == 0:
-                return False
+                return None
             if d & (d - 1) == 0:  # singleton: remove value from peers
                 nd_mask = ~d
                 for p in peers[i]:
@@ -96,44 +131,48 @@ def solve_one(n, grid, cons):
                     if pd & d:
                         pd &= nd_mask
                         if pd == 0:
-                            return False
+                            return None
                         dom[p] = pd
                         if not inqueue[p]:
-                            inqueue[p] = True
+                            inqueue[p] = 1
                             queue.append(p)
             # Inequality arcs: neighbours above i must exceed min(i);
             # neighbours below i must stay under max(i).
             mn = (d & -d).bit_length()       # smallest possible value
             mx = d.bit_length()              # largest possible value
-            above_mask = full & ~((1 << mn) - 1)   # values > mn
-            below_mask = (1 << (mx - 1)) - 1       # values < mx
+            above_mask = above_masks[mn]     # values > mn
+            below_mask = below_masks[mx]     # values < mx
             for b in greater[i]:
                 bd = dom[b]
                 nbd = bd & above_mask
                 if nbd != bd:
                     if nbd == 0:
-                        return False
+                        return None
                     dom[b] = nbd
                     if not inqueue[b]:
-                        inqueue[b] = True
+                        inqueue[b] = 1
                         queue.append(b)
             for a in lesser[i]:
                 ad = dom[a]
                 nad = ad & below_mask
                 if nad != ad:
                     if nad == 0:
-                        return False
+                        return None
                     dom[a] = nad
                     if not inqueue[a]:
-                        inqueue[a] = True
+                        inqueue[a] = 1
                         queue.append(a)
-        return True
+        return queue
 
-    def hidden_singles(dom):
+    def hidden_singles(dom, unit_ids):
         """Assign any value that fits in exactly one cell of a row/column.
+        Only unit_ids are scanned: a unit can gain a hidden single only
+        when one of its cells shrank, so rescanning untouched units (the
+        old behaviour, and the profiled hot spot) is pure waste.
         Returns list of changed cells, or None on contradiction."""
         changed = []
-        for unit in units:
+        for uid in unit_ids:
+            unit = units[uid]
             # Bit trick: once = values seen in >=1 cell, twice = in >=2.
             once = 0
             twice = 0
@@ -155,32 +194,43 @@ def solve_one(n, grid, cons):
                         break
         return changed
 
-    def search(dom):
-        # Propagate + hidden singles until stable.
+    def dirty_units(cells):
+        """Sorted row/column unit ids touched by the given cells."""
+        seen = bytearray(2 * n)
+        for i in cells:
+            r_uid, c_uid = cell_units[i]
+            seen[r_uid] = 1
+            seen[c_uid] = 1
+        return [uid for uid in range(2 * n) if seen[uid]]
+
+    def search(dom, unit_ids):
+        # Propagate + hidden singles until stable, rescanning only the
+        # units whose cells changed in the previous round. Assignments a
+        # hidden-single scan makes in other units are safe: those cells
+        # seed the next propagation, whose touched units are rescanned.
         while True:
-            changed = hidden_singles(dom)
+            changed = hidden_singles(dom, unit_ids)
             if changed is None:
                 return None
             if not changed:
                 break
-            if not propagate(dom, changed):
+            queue = propagate(dom, changed)
+            if queue is None:
                 return None
+            unit_ids = dirty_units(queue)
         # Pick the MRV cell (fewest candidates > 1); tie-break by degree.
         best = -1
         best_count = n + 1
         best_deg = -1
         for i in range(nn):
             d = dom[i]
-            cnt = d.bit_count()
+            cnt = _POPCOUNT[d]
             if 1 < cnt < best_count or (
-                cnt == best_count and cnt > 1
-                and len(peers[i]) + len(greater[i]) + len(lesser[i]) > best_deg
+                cnt == best_count and cnt > 1 and degree[i] > best_deg
             ):
                 best = i
                 best_count = cnt
-                best_deg = len(peers[i]) + len(greater[i]) + len(lesser[i])
-                if cnt == 2 and best_deg >= 2 * (n - 1) + 2:
-                    pass  # keep scanning for a higher-degree binary cell
+                best_deg = degree[i]
         if best < 0:
             return dom  # every cell is a singleton: solved
         d = dom[best]
@@ -189,15 +239,16 @@ def solve_one(n, grid, cons):
             d ^= bit
             child = dom[:]
             child[best] = bit
-            if propagate(child, [best]):
-                result = search(child)
+            queue = propagate(child, [best])
+            if queue is not None:
+                result = search(child, dirty_units(queue))
                 if result is not None:
                     return result
         return None
 
-    if not propagate(dom, list(range(nn))):
+    if propagate(dom, list(range(nn))) is None:
         raise ValueError("unsatisfiable puzzle")
-    solved = search(dom)
+    solved = search(dom, range(2 * n))
     if solved is None:
         raise ValueError("unsatisfiable puzzle")
     return [d.bit_length() for d in solved]
